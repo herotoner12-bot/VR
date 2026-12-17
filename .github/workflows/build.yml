@@ -1,0 +1,108 @@
+name: Build APK
+on: [push, workflow_dispatch]
+env:
+  GV: 4.7.2
+defaults:
+  run:
+    shell: bash
+jobs:
+  apk:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with: {distribution: temurin, java-version: '21'}
+      - uses: actions/setup-python@v5
+        with: {python-version: '3.12'}
+      - name: Build ARCore plugin
+        run: |
+          set -euo pipefail
+          $ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager "platform-tools" "cmake;3.22.1" \
+            "ndk;27.0.12077973" "platforms;android-33" "build-tools;35.0.0" \
+            "ndk;29.0.14206865" "platforms;android-36" "build-tools;36.1.0" < <(yes) >/dev/null
+          pip install scons==4.9.1
+          git clone https://github.com/Hankium/godot_arcore ../arcore
+          cd ../arcore
+          git checkout 89c7fb5a1ff7d69535d35f2bf39473cb386cbbae
+          git submodule update --init --recursive
+          python3 $GITHUB_WORKSPACE/tools/patch_plugin.py .
+          cd godot-cpp
+          for t in template_debug template_release; do
+            ANDROID_NDK_ROOT=$ANDROID_HOME/ndk/27.0.12077973 scons platform=android arch=arm64 target=$t ANDROID_HOME= custom_api_file=../thirdparty/godot_cpp_extension_api/extension_api.json -j4
+          done
+          cd ..
+          echo "sdk.dir=$ANDROID_HOME" > local.properties
+          sed -i 's/\r$//' gradlew
+          chmod +x gradlew
+          ./gradlew assemble --no-daemon
+          A=plugin/demo/addons/ARCorePlugin/bin
+          test -s $A/release/ARCorePlugin-release.aar
+          unzip -l $A/debug/ARCorePlugin-debug.aar > /tmp/aar.txt
+          grep jni/arm64-v8a/libARCorePlugin.so /tmp/aar.txt
+          grep plugin.gdextension /tmp/aar.txt
+          unzip -l $A/release/ARCorePlugin-release.aar > /tmp/aar-release.txt
+          grep jni/arm64-v8a/libARCorePlugin.so /tmp/aar-release.txt
+          mkdir -p $GITHUB_WORKSPACE/addons
+          cp -r plugin/demo/addons/ARCorePlugin $GITHUB_WORKSPACE/addons/
+      - name: Install Godot
+        run: |
+          set -euo pipefail
+          B=https://github.com/godotengine/godot/releases/download/$GV-stable
+          wget -q $B/Godot_v$GV-stable_linux.x86_64.zip $B/Godot_v$GV-stable_export_templates.tpz
+          sha256sum -c - <<EOF
+          cadd3204e728a35d3f13adb7fd0d7902636b79f6b95c40c265eb73b6c35329e4  Godot_v$GV-stable_linux.x86_64.zip
+          f298490b8d44d934be425a5a65a51bf15f422428b229a06a6e11d9ffea248011  Godot_v$GV-stable_export_templates.tpz
+          EOF
+          unzip -q Godot_v$GV-stable_linux.x86_64.zip -d $HOME/godot
+          mkdir -p $HOME/.local/share/godot/export_templates
+          unzip -q Godot_v$GV-stable_export_templates.tpz -d /tmp/t
+          mv /tmp/t/templates $HOME/.local/share/godot/export_templates/$GV.stable
+          rm *.zip *.tpz
+      - name: Export APK
+        run: |
+          set -euo pipefail
+          G=$HOME/godot/Godot_v$GV-stable_linux.x86_64
+          keytool -genkeypair -keystore $HOME/debug.keystore -storepass android -keypass android -alias androiddebugkey -keyalg RSA -validity 10000 -dname "CN=Android Debug"
+          mkdir -p $HOME/.config/godot build
+          cat > $HOME/.config/godot/editor_settings-4.7.tres <<EOF
+          [gd_resource type="EditorSettings" format=3]
+
+          [resource]
+          export/android/android_sdk_path = "$ANDROID_HOME"
+          export/android/java_sdk_path = "$JAVA_HOME"
+          export/android/debug_keystore = "$HOME/debug.keystore"
+          export/android/debug_keystore_user = "androiddebugkey"
+          export/android/debug_keystore_pass = "android"
+          EOF
+          $G --headless --editor --quit
+          grep -q ARCoreInterfaceInstance project.godot
+          test -f addons/ARCorePlugin/ARCoreInterface.gd
+          python3 tools/check_api.py ../arcore
+          python3 tools/check_permission.py
+          timeout 300 $G --headless --script res://tests/test_ar.gd 2>&1 | tee test.log
+          grep -q "TESTS DONE fails=0" test.log
+          if grep -E "SCRIPT ERROR|Parse Error|^FAIL" test.log; then exit 1; fi
+          $G --headless --install-android-build-template --export-debug Android build/HERO_CRAFT_AR.apk
+      - name: Verify APK
+        run: |
+          set -euo pipefail
+          APK=build/HERO_CRAFT_AR.apk
+          BT=$ANDROID_HOME/build-tools/36.1.0
+          test -s $APK
+          unzip -tq $APK
+          $BT/apksigner verify $APK
+          $BT/aapt2 dump badging $APK > badging.txt
+          grep android.permission.CAMERA badging.txt
+          grep "native-code: 'arm64-v8a'" badging.txt
+          unzip -l $APK > files.txt
+          grep -w AndroidManifest.xml files.txt
+          grep -w classes.dex files.txt
+          grep "package: name='com.herotoner.herocraftar'" badging.txt
+          grep -w assets/addons/ARCorePlugin/plugin.gdextension files.txt
+          for l in libgodot_android.so libARCorePlugin.so libarcore_sdk_c.so libc++_shared.so; do
+            unzip -o -q $APK lib/arm64-v8a/$l -d apk
+            readelf -h apk/lib/arm64-v8a/$l > elf.txt
+            grep AArch64 elf.txt
+          done
+      - uses: actions/upload-artifact@v4
+        with: {name: HERO_CRAFT_AR-apk, path: build/HERO_CRAFT_AR.apk}
