@@ -10,6 +10,14 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
+      - name: Unpack project ZIP
+        run: |
+          set -euo pipefail
+          unzip -o HERO_CRAFT_AR_FINAL2*.zip -x '.github/*'
+          test -f project.godot
+          test -f tools/patch_plugin.py
+          test -f scripts/ar/ar_main.gd
+          test -f tests/test_ar.gd
       - uses: actions/setup-java@v4
         with: {distribution: temurin, java-version: '21'}
       - uses: actions/setup-python@v5
